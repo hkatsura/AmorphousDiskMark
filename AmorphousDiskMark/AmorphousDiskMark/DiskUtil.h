@@ -27,6 +27,10 @@
 
 + (instancetype)diskUtilWithDelegate:(id <DiskUtilDelegate>)delegate;
 
++ (NSArray<NSDictionary *> *)scanMountInfo;
++ (NSDictionary *)healthFromSMARTData:(NSDictionary *)data;
++ (NSDictionary *)readHealthForDevice:(NSString *)device;
+- (NSDictionary *)deviceInfoForMount:(NSDictionary *)mount;
 + (NSError *)warmupPath:(NSString *)path;
 + (NSString *)testFilePathForDirectory:(NSString *)directory;
 

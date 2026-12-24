@@ -22,6 +22,102 @@
 @end
 
 @implementation DiskUtil
+// Look up the backing store when the mounted volume is synthesized by APFS.
+- (NSDictionary *)deviceInfoForMount:(NSDictionary *)mount
+{
+    NSString *name = mount[@"apfsPhysicalStore"];
+    if (!name.length && [mount[@"fromname"] hasPrefix:@"/dev/"]) {
+        name = [mount[@"fromname"] lastPathComponent];
+    }
+    if (!name.length || !_daSession) return @{};
+
+    DADiskRef disk = DADiskCreateFromBSDName(NULL, _daSession, name.UTF8String);
+    if (!disk) return @{};
+    DADiskRef whole = DADiskCopyWholeDisk(disk);
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    [info addEntriesFromDictionary:CFBridgingRelease(DADiskCopyDescription(whole ?: disk)) ?: @{}];
+
+    io_service_t media = DADiskCopyIOMedia(whole ?: disk);
+    if (media) {
+        for (NSString *key in @[@"Device Characteristics", @"SMART Capable", @"NVMe SMART Capable"]) {
+            info[key] = CFBridgingRelease(IORegistryEntrySearchCFProperty(
+                media, kIOServicePlane, (__bridge CFStringRef)key, NULL,
+                kIORegistryIterateRecursively | kIORegistryIterateParents));
+        }
+        IOObjectRelease(media);
+    }
+    if (whole) CFRelease(whole);
+    CFRelease(disk);
+    return info;
+}
+
+
+
+// smartctl performs read-only queries. Run this method on a background queue.
++ (NSDictionary *)readHealthForDevice:(NSString *)device
+{
+    if (!device.length) return @{@"status": @"No physical device available"};
+    NSString *executable = nil;
+    for (NSString *path in @[@"/opt/homebrew/bin/smartctl", @"/usr/local/bin/smartctl", @"/usr/sbin/smartctl"]) {
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:path]) {
+            executable = path;
+            break;
+        }
+    }
+    if (!executable) return @{@"status": @"Install smartmontools to read health data"};
+
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = executable;
+    task.arguments = @[@"-a", @"-j", device];
+    NSPipe *output = [NSPipe pipe];
+    task.standardOutput = output;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    NSError *error = nil;
+    if (![task launchAndReturnError:&error]) {
+        return @{@"status": error.localizedDescription ?: @"Unable to start smartctl"};
+    }
+    // Drain stdout while the process runs, and bound a stalled device query.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (task.running) [task terminate];
+    });
+    NSData *bytes = [output.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    id json = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
+    if (![json isKindOfClass:NSDictionary.class]) {
+        return @{@"status": @"Health query failed or timed out"};
+    }
+    // Nonzero exit codes can indicate failing health, so retain available readings.
+    return [self healthFromSMARTData:json];
+}
+
++ (NSDictionary *)healthFromSMARTData:(NSDictionary *)data
+{
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSDictionary *nvme = data[@"nvme_smart_health_information_log"];
+    NSNumber *temperature = data[@"temperature"][@"current"] ?: nvme[@"temperature"];
+    NSNumber *hours = data[@"power_on_time"][@"hours"] ?: nvme[@"power_on_hours"];
+    NSNumber *passed = data[@"smart_status"][@"passed"];
+    NSNumber *warning = nvme[@"critical_warning"];
+    if (temperature) result[@"temperature"] = [NSString stringWithFormat:@"%@ °C", temperature];
+    if (hours) result[@"hours"] = [NSString stringWithFormat:@"%@ hours", hours];
+    if (passed) result[@"health"] = passed.boolValue ? @"Passed" : @"FAILING";
+    else if (warning) result[@"health"] = warning.unsignedLongLongValue ? @"Critical warning" : @"Passed";
+    NSNumber *used = nvme[@"percentage_used"];
+    if (used) result[@"used"] = [NSString stringWithFormat:@"%@%% endurance used", used];
+    if (nvme[@"available_spare"]) result[@"spare"] = [NSString stringWithFormat:@"%@%%", nvme[@"available_spare"]];
+    if (data[@"power_cycle_count"]) result[@"cycles"] = [data[@"power_cycle_count"] description];
+    if (nvme[@"media_errors"]) result[@"errors"] = [nvme[@"media_errors"] description];
+    NSString *status = result.count ? @"Available readings from SMART" : @"No health readings exposed by this device";
+    for (NSDictionary *message in data[@"smartctl"][@"messages"]) {
+        if ([message[@"severity"] isEqual:@"error"]) {
+            status = message[@"string"] ?: status;
+            break;
+        }
+    }
+    result[@"status"] = status;
+    return result;
+}
 
 // singleton DASessionRef
 + (DASessionRef)daSession
