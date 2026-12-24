@@ -60,3 +60,24 @@ UI design used with permission from the author of CrystalDiskMark.
 ## Links
 - [Katsura Shareware](https://katsurashareware.com/)
 - [CrystalDiskMark](http://crystalmark.info/)
+
+### Disk health measurements
+
+Open **Window → Disk Information** (Command-I), then click **Refresh** to
+read the selected volume's backing disk. Health measurements use smartmontools
+7 or later. Install it with Homebrew if needed:
+
+```sh
+brew install smartmontools
+```
+
+The app looks for smartctl in /opt/homebrew/bin, /usr/local/bin and /usr/sbin.
+It runs a read-only SMART query in the background. Available measurements
+include overall health, temperature, power-on hours, power cycles, NVMe
+endurance used, available spare and media errors. Missing readings appear as
+Unavailable. Endurance used is the drive's reported wear estimate, which can
+exceed 100 percent.
+
+Some drives, USB adapters and sandboxed builds restrict SMART access. The
+window shows query errors without discarding measurements that were returned.
+The app does not request administrator privileges or enable SMART on a drive.

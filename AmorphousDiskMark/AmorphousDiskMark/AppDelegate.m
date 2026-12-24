@@ -207,6 +207,8 @@ enum
 
 @property (strong) DiskMark *mDiskMark;
 
+@property (strong) NSWindow *diskInfoWindow;
+@property (strong) NSUUID *diskHealthRequest;
 @property (strong) DiskUtil *mDiskUtil;
 
 @property (strong) NSMutableDictionary *scores;
@@ -1365,12 +1367,122 @@ enum
 
 - (BOOL) validateMenuItem:(NSMenuItem *)menuItem
 {
-    return [self isTestSettingMenuItem:menuItem];
+    return menuItem.action == @selector(showDiskInfo:) || [self isTestSettingMenuItem:menuItem];
 }
 
 #pragma mark --- NSApplicationDelegate ---
+#pragma mark - Disk information
+
+- (void)showDiskInfo:(id)sender
+{
+    if (!_diskInfoWindow) {
+        _diskInfoWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 530, 880)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+            backing:NSBackingStoreBuffered defer:NO];
+        _diskInfoWindow.releasedWhenClosed = NO;
+        _diskInfoWindow.title = @"Disk Information";
+        [_diskInfoWindow center];
+    }
+
+    NSString *path = self.testPath;
+    NSString *point = path.length ? [DiskUtil mountPointForPath:path] : nil;
+    NSDictionary *mount = nil;
+    for (NSDictionary *candidate in [DiskUtil scanMountInfo]) {
+        if ([candidate[@"onname"] isEqual:point]) {
+            mount = candidate;
+            break;
+        }
+    }
+
+    NSView *view = [[NSView alloc] initWithFrame:_diskInfoWindow.contentView.bounds];
+    _diskInfoWindow.contentView = view;
+    NSButton *refresh = [NSButton buttonWithTitle:@"Refresh" target:self action:@selector(showDiskInfo:)];
+    refresh.frame = NSMakeRect(407, 826, 105, 32);
+    [view addSubview:refresh];
+
+    __block CGFloat y = 830;
+    void (^heading)(NSString *) = ^(NSString *title) {
+        NSTextField *field = [NSTextField labelWithString:title];
+        field.frame = NSMakeRect(22, y, 375, 26);
+        field.font = [NSFont boldSystemFontOfSize:18];
+        field.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        field.toolTip = title;
+        [view addSubview:field];
+        y -= 32;
+    };
+    void (^row)(NSString *, id) = ^(NSString *label, id value) {
+        NSTextField *key = [NSTextField labelWithString:label];
+        key.frame = NSMakeRect(22, y, 145, 21);
+        key.textColor = NSColor.secondaryLabelColor;
+        [view addSubview:key];
+        NSString *text = [value description];
+        NSTextField *field = [NSTextField labelWithString:text.length ? text : @"Unavailable"];
+        field.frame = NSMakeRect(170, y, 336, 21);
+        field.selectable = YES;
+        field.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        field.toolTip = text;
+        [view addSubview:field];
+        y -= 26;
+    };
+
+    if (!mount) {
+        heading(@"Volume unavailable");
+        row(@"Next step", @"Select a mounted volume and click Refresh.");
+    } else {
+        NSDictionary *disk = [_mDiskUtil deviceInfoForMount:mount];
+        NSDictionary *device = disk[@"Device Characteristics"];
+        NSNumber *smart = disk[@"NVMe SMART Capable"] ?: disk[@"SMART Capable"];
+        heading([mount[@"daVolumeName"] length] ? mount[@"daVolumeName"] : point);
+        row(@"Mount point", point);
+        row(@"File system", [DiskUtil localizedFileSystemNameForKind:mount[@"fstype"] type:mount[@"daVolumeType"]]);
+        row(@"Capacity", [DiskUtil humanReadableSize:[mount[@"size"] unsignedLongLongValue]]);
+        row(@"Available", [DiskUtil humanReadableSize:[mount[@"freeSize"] unsignedLongLongValue]]);
+        row(@"File system block", [NSString stringWithFormat:@"%@ bytes", mount[@"bsize"]]);
+        row(@"Access", [mount[@"isReadOnly"] boolValue] ? @"Read only" : @"Read/write");
+        y -= 14;
+        heading(@"Device");
+        row(@"Model", device[@"Product Name"] ?: disk[@"DADeviceModel"] ?: mount[@"daDeviceModel"]);
+        row(@"Disk identifier", disk[@"DAMediaBSDName"]);
+        row(@"Connection", disk[@"DADeviceProtocol"]);
+        row(@"Medium", device[@"Medium Type"]);
+        row(@"Firmware", device[@"Product Revision Level"] ?: disk[@"DADeviceRevision"]);
+        row(@"Serial number", device[@"Serial Number"]);
+        row(@"SMART support", smart ? ([smart boolValue] ? @"Yes" : @"No") : nil);
+        NSNumber *blockSize = device[@"Physical Block Size"];
+        row(@"Physical block", blockSize ? [NSString stringWithFormat:@"%@ bytes", blockSize] : nil);
+        y -= 14;
+        heading(@"Health measurements");
+        NSArray *labels = @[@"Overall health", @"Temperature", @"Power-on time",
+                            @"NVMe endurance", @"Available spare", @"Power cycles", @"Media errors", @"Status"];
+        NSArray *keys = @[@"health", @"temperature", @"hours", @"used", @"spare", @"cycles", @"errors", @"status"];
+        NSMutableArray<NSTextField *> *fields = [NSMutableArray array];
+        for (NSString *label in labels) {
+            row(label, @"Reading…");
+            [fields addObject:(NSTextField *)view.subviews.lastObject];
+        }
+        NSUUID *request = [NSUUID UUID];
+        self.diskHealthRequest = request;
+        NSString *identifier = disk[@"DAMediaBSDName"];
+        NSString *devicePath = identifier.length ? [@"/dev/" stringByAppendingString:identifier] : nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSDictionary *health = [DiskUtil readHealthForDevice:devicePath];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![self.diskHealthRequest isEqual:request] || self.diskInfoWindow.contentView != view) return;
+                [keys enumerateObjectsUsingBlock:^(NSString *key, NSUInteger index, BOOL *stop) {
+                    fields[index].stringValue = health[key] ?: @"Unavailable";
+                    fields[index].toolTip = fields[index].stringValue;
+                }];
+            });
+        });
+    }
+    [_diskInfoWindow makeKeyAndOrderFront:nil];
+}
+
 
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification {
+    NSMenuItem *info = [NSApp.windowsMenu insertItemWithTitle:@"Disk Information"
+        action:@selector(showDiskInfo:) keyEquivalent:@"i" atIndex:0];
+    info.target = self;
 #pragma unused(aNotification)
     
     KSLog(@"%s: entered", __func__);
